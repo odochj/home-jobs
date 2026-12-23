@@ -1,5 +1,7 @@
 """The queue client (apps SPEC 5.4), shared by every producer and worker."""
 
+import hashlib
+import json
 import time
 from collections.abc import Sequence
 from datetime import datetime, timedelta
@@ -11,14 +13,25 @@ from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 from pydantic.dataclasses import dataclass
 
-from home_jobs.config import default_worker_id
+from home_jobs.config import WorkerSettings
 
 FINISHED = frozenset({"done", "failed", "dead"})
 DONE_CHANNEL = "core_jobs_done"
 
 # A job may only be changed by the worker that still holds it.
-_HELD = "id = %(id)s AND status = 'running' AND locked_by = %(worker)s"
+# `attempts` tells two claims by one worker_id apart (a stale run after a reap).
+_HELD = """id = %(id)s AND status = 'running' AND locked_by = %(worker)s
+           AND attempts = %(attempts)s"""
 _UNLOCK = "locked_by = NULL, heartbeat_at = NULL"
+
+
+def dedupe_key(
+    kind: str, input_sha256: str, prompt_version: str, model_class: str | None = None
+) -> str:
+    """The key to pass to `enqueue` (code SPEC 1.3). The exact model isn't part of
+    it: the worker picks that and records it in `result.model`."""
+    parts = json.dumps([kind, input_sha256, prompt_version, model_class])
+    return hashlib.sha256(parts.encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -60,7 +73,7 @@ class JobClient:
         max_backoff: timedelta = timedelta(hours=1),
     ):
         self.conn = conn
-        self.worker_id = worker_id or default_worker_id()
+        self.worker_id = worker_id or WorkerSettings().worker_id
         self.backoff = backoff
         self.max_backoff = max_backoff
 
@@ -83,6 +96,12 @@ class JobClient:
             self.conn.cursor(row_factory=class_row(Job)) as cur,
         ):
             return cur.execute(query, params).fetchone()
+
+    def _notify(self, job: Job) -> None:
+        """Tell listeners that a job has finished, and how."""
+        if job.finished:
+            payload = json.dumps({"id": job.id, "status": job.status})
+            self.conn.execute("SELECT pg_notify(%s, %s)", (DONE_CHANNEL, payload))
 
     def _require_idle(self, method: str) -> None:
         if self.conn.info.transaction_status != TransactionStatus.IDLE:
@@ -137,6 +156,8 @@ class JobClient:
     ) -> Job | None:
         """Take the most urgent due job, or None. `kinds=None` means any kind.
         `model_classes` limits `llm` jobs only; None means any."""
+        if any(isinstance(arg, str) for arg in (kinds, needs, model_classes)):
+            raise TypeError("kinds, needs and model_classes are lists, not strings")
         self._require_idle("claim")
         return self._one(
             """UPDATE core.jobs
@@ -161,35 +182,46 @@ class JobClient:
             },
         )
 
-    def _update_held(self, job_id: int, changes: str, **params) -> Job | None:
-        return self._one(
-            f"UPDATE core.jobs SET {changes} WHERE {_HELD} RETURNING *",
-            {"id": job_id, "worker": self.worker_id, **params},
-        )
-
-    def heartbeat(self, job_id: int) -> bool:
-        """False means this worker no longer holds the job."""
-        return self._update_held(job_id, "heartbeat_at = now()") is not None
-
-    def complete(self, job_id: int, result: Any) -> bool:
-        """Store the result and notify listeners. False: not ours, nothing written."""
+    def _update_held(self, job: Job, changes: str, **params) -> Job | None:
+        """Change a job this claim still holds, and notify if that finished it."""
         with self.conn.transaction():
-            job = self._update_held(
-                job_id,
-                f"status = 'done', result = %(result)s, error = NULL, {_UNLOCK}",
-                result=Jsonb(result),
+            changed = self._one(
+                f"UPDATE core.jobs SET {changes} WHERE {_HELD} RETURNING *",
+                {
+                    "id": job.id,
+                    "worker": self.worker_id,
+                    "attempts": job.attempts,
+                    **params,
+                },
             )
-            if job:
-                self.conn.execute(
-                    "SELECT pg_notify(%s, %s)", (DONE_CHANNEL, str(job_id))
-                )
-        return job is not None
+            if changed:
+                self._notify(changed)
+        return changed
 
-    def fail(self, job_id: int, error: str, *, permanent: bool = False) -> Job | None:
+    # The four calls below take the Job that `claim` returned. They do nothing
+    # if that claim has been lost.
+
+    def heartbeat(self, job: Job) -> bool:
+        """False means this claim no longer holds the job."""
+        return self._update_held(job, "heartbeat_at = now()") is not None
+
+    def complete(self, job: Job, result: Any) -> bool:
+        """Store the result. False: not ours, nothing written. Raises ValueError
+        (or TypeError) for a result jsonb can't hold, such as one with \\u0000;
+        the job stays running, so `fail` it."""
+        changes = f"status = 'done', result = %(result)s, error = NULL, {_UNLOCK}"
+        try:
+            return self._update_held(job, changes, result=Jsonb(result)) is not None
+        except psycopg.DataError as error:
+            raise ValueError(f"result can't be stored: {error}") from error
+
+    def fail(self, job: Job, error: str, *, permanent: bool = False) -> Job | None:
         """Re-queue with exponential backoff, or `dead` once attempts are used up.
         `permanent=True` marks it `failed` with no retry. None: not ours."""
+        # Text can't hold NUL or lone surrogates, and failing must not fail.
+        error = error.replace("\x00", "").encode(errors="replace").decode()
         return self._update_held(
-            job_id,
+            job,
             f"""status = CASE WHEN %(permanent)s THEN 'failed'
                               WHEN attempts >= max_attempts THEN 'dead'
                               ELSE 'queued' END,
@@ -205,10 +237,44 @@ class JobClient:
             max_backoff=self.max_backoff,
         )
 
-    def release(self, job_id: int) -> bool:
+    def release(self, job: Job) -> bool:
         """Hand a job back unfinished (shutdown). It doesn't count as an attempt."""
         changes = f"status = 'queued', attempts = greatest(attempts - 1, 0), {_UNLOCK}"
-        return self._update_held(job_id, changes) is not None
+        return self._update_held(job, changes) is not None
+
+    def requeue(self, job_id: int) -> Job | None:
+        """Retry a `failed` or `dead` job from scratch. None: it is neither.
+        For the owning app, at most once per run for each job."""
+        return self._one(
+            f"""UPDATE core.jobs
+                SET status = 'queued', attempts = 0, run_after = now(),
+                    result = NULL, error = NULL, {_UNLOCK}
+                WHERE id = %(id)s AND status IN ('failed', 'dead')
+                RETURNING *""",
+            {"id": job_id},
+        )
+
+    def reap(self, older_than: timedelta = timedelta(minutes=10)) -> list[Job]:
+        """Re-queue running jobs with no heartbeat for `older_than`, or mark them
+        `dead` if their attempts are used up. Safe to run from several places."""
+        with self.conn.transaction():
+            with self.conn.cursor(row_factory=class_row(Job)) as cur:
+                jobs = cur.execute(
+                    f"""UPDATE core.jobs
+                        SET status = CASE WHEN attempts >= max_attempts THEN 'dead'
+                                          ELSE 'queued' END,
+                            error = 'reaped: no heartbeat', {_UNLOCK}
+                        WHERE id IN (
+                            SELECT id FROM core.jobs
+                            WHERE status = 'running'
+                              AND heartbeat_at < now() - %(older_than)s
+                            FOR UPDATE SKIP LOCKED)
+                        RETURNING *""",
+                    {"older_than": older_than},
+                ).fetchall()
+            for job in jobs:
+                self._notify(job)
+        return jobs
 
     def wait(self, job_id: int, timeout: float, poll: float = 0.5) -> Job:
         """Poll until the job is done, failed or dead. Raises TimeoutError."""

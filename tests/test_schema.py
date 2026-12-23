@@ -1,10 +1,11 @@
 import uuid
+from datetime import timedelta
 
 import psycopg
 import pytest
 from psycopg import sql
 
-from home_jobs import apply_schema
+from home_jobs import JobClient, apply_schema
 
 
 @pytest.mark.parametrize("kind", ["recipe.generate", "Recipe.generate", "recipe."])
@@ -52,3 +53,45 @@ def test_no_database_create_needed_when_schema_exists(database_url):
             conn.execute("RESET ROLE")
             conn.execute(sql.SQL("DROP OWNED BY {} CASCADE").format(role))
             conn.execute(sql.SQL("DROP ROLE {}").format(role))
+
+
+def test_documented_grants_are_enough(queue_url):
+    name = f"home_jobs_test_{uuid.uuid4().hex[:12]}"
+    role = sql.Identifier(name)
+    with JobClient.connect(queue_url, "w") as jobs:
+        run = jobs.conn.execute
+
+        def grant(privileges):
+            run(
+                sql.SQL("GRANT {} ON core.jobs TO {}").format(sql.SQL(privileges), role)
+            )
+
+        run(sql.SQL("CREATE ROLE {} NOLOGIN").format(role))
+        try:
+            run(sql.SQL("GRANT USAGE ON SCHEMA core TO {}").format(role))
+            grant("INSERT")
+            run(sql.SQL("SET ROLE {}").format(role))
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                jobs.enqueue("a.b", "cpu", {}, dedupe_key="k")
+            run("RESET ROLE")
+            grant("SELECT")  # producer: SELECT, INSERT
+            run(sql.SQL("SET ROLE {}").format(role))
+            job = jobs.enqueue("a.b", "cpu", {}, dedupe_key="k")
+            assert jobs.enqueue("a.b", "cpu", {}, dedupe_key="k") == job
+            run("RESET ROLE")
+            run(sql.SQL("REVOKE INSERT ON core.jobs FROM {}").format(role))
+            grant("UPDATE")  # worker: SELECT, UPDATE
+            run(sql.SQL("SET ROLE {}").format(role))
+            claimed = jobs.claim(None, ["cpu"])
+            assert jobs.heartbeat(claimed)
+            assert jobs.release(claimed)
+            claimed = jobs.claim(None, ["cpu"])
+            assert jobs.reap(older_than=timedelta(0))
+            claimed = jobs.claim(None, ["cpu"])
+            assert jobs.fail(claimed, "x", permanent=True)
+            assert jobs.requeue(job.id)
+            assert jobs.complete(jobs.claim(None, ["cpu"]), {})
+        finally:
+            run("RESET ROLE")
+            run(sql.SQL("DROP OWNED BY {}").format(role))
+            run(sql.SQL("DROP ROLE {}").format(role))

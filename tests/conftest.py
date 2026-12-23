@@ -9,9 +9,12 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from home_jobs import JobClient, apply_schema
+from home_jobs.config import Settings, WorkerSettings
 
 for name in ("POSTGRES_URL", "WORKER_ID"):
     os.environ.pop(name, None)
+for settings in (Settings, WorkerSettings):
+    settings.model_config["env_file"] = None
 
 ADMIN_URL = os.environ.get("TEST_DATABASE_URL", "postgresql://localhost:5432/postgres")
 
@@ -44,6 +47,8 @@ def make_client(queue_url):
 
     def make(worker_id="producer", **options):
         clients.append(JobClient.connect(queue_url, worker_id, **options))
+        # A claim that waits on a lock instead of skipping it fails, not hangs.
+        clients[-1].conn.execute("SET lock_timeout = '2s'")
         return clients[-1]
 
     yield make
