@@ -19,3 +19,12 @@ class WorkerSettings(BaseSettings):
 
 class Settings(WorkerSettings):
     postgres_url: str
+
+
+class AiWorkerSettings(Settings):
+    worker_needs: str = "llm"
+    worker_model_classes: str = "small,large,vision"
+    openai_base_url: str = "http://127.0.0.1:11434/v1"
+    model_small: str | None = None
+    model_large: str | None = None
+    model_vision: str | None = None

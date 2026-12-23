@@ -9,11 +9,15 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from home_jobs import JobClient, apply_schema
-from home_jobs.config import Settings, WorkerSettings
+from home_jobs.config import AiWorkerSettings, Settings, WorkerSettings
 
-for name in ("POSTGRES_URL", "WORKER_ID"):
-    os.environ.pop(name, None)
-for settings in (Settings, WorkerSettings):
+for name in list(os.environ):
+    if name.startswith(("WORKER_", "MODEL_")) or name in (
+        "POSTGRES_URL",
+        "OPENAI_BASE_URL",
+    ):
+        del os.environ[name]
+for settings in (AiWorkerSettings, Settings, WorkerSettings):
     settings.model_config["env_file"] = None
 
 ADMIN_URL = os.environ.get("TEST_DATABASE_URL", "postgresql://localhost:5432/postgres")

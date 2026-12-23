@@ -202,7 +202,9 @@ class JobClient:
     # if that claim has been lost.
 
     def heartbeat(self, job: Job) -> bool:
-        """False means this claim no longer holds the job."""
+        """False means this claim no longer holds the job. Refuses to run inside a
+        transaction, where nobody else would see it."""
+        self._require_idle("heartbeat")
         return self._update_held(job, "heartbeat_at = now()") is not None
 
     def complete(self, job: Job, result: Any) -> bool:
@@ -237,14 +239,19 @@ class JobClient:
             max_backoff=self.max_backoff,
         )
 
-    def release(self, job: Job) -> bool:
-        """Hand a job back unfinished (shutdown). It doesn't count as an attempt."""
-        changes = f"status = 'queued', attempts = greatest(attempts - 1, 0), {_UNLOCK}"
-        return self._update_held(job, changes) is not None
+    def release(self, job: Job, delay: timedelta | None = None) -> bool:
+        """Hand a job back unfinished. It doesn't count as an attempt. With `delay`,
+        it isn't due again until then, so that other jobs go first."""
+        changes = f"""status = 'queued', attempts = greatest(attempts - 1, 0),
+            run_after = coalesce(now() + %(delay)s::interval, run_after), {_UNLOCK}"""
+        return self._update_held(job, changes, delay=delay) is not None
 
     def requeue(self, job_id: int) -> Job | None:
         """Retry a `failed` or `dead` job from scratch. None: it is neither.
-        For the owning app, at most once per run for each job."""
+        For the owning app, at most once per run for each job.
+
+        Limit: attempts start again at 0, so a run that was reaped to `dead` and is
+        still alive can match a later claim made under the same worker_id."""
         return self._one(
             f"""UPDATE core.jobs
                 SET status = 'queued', attempts = 0, run_after = now(),

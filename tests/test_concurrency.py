@@ -5,6 +5,8 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
+import pytest
+
 WORKERS = 8
 
 
@@ -68,6 +70,13 @@ def test_reap_requeues_or_kills_only_silent_jobs(client):
     assert client.reap(older_than=timedelta(0))[0].id == alive.id
 
 
+def test_nine_minutes_of_silence_is_not_reaped(client):
+    add(client)
+    client.claim(None, ["cpu"])
+    silence(client, minutes=9)
+    assert client.reap() == []
+
+
 def test_concurrent_reaps_take_each_job_once(client, make_client):
     for _ in range(50):
         add(client)
@@ -89,6 +98,13 @@ def test_stale_claim_cannot_touch_the_newer_one(client):
     assert client.fail(stale, "old") is None
     assert client.get(job_id).status == "running"
     assert client.complete(fresh, {"new": True})
+
+
+def test_heartbeat_refuses_an_open_transaction(client):
+    add(client)
+    job = client.claim(None, ["cpu"])
+    with client.conn.transaction(), pytest.raises(RuntimeError):
+        client.heartbeat(job)
 
 
 def test_requeue_resets_failed_and_dead_only(client):

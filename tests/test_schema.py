@@ -55,6 +55,11 @@ def test_no_database_create_needed_when_schema_exists(database_url):
             conn.execute(sql.SQL("DROP ROLE {}").format(role))
 
 
+AI_WORKER_UPDATE = (
+    "UPDATE (status, attempts, locked_by, heartbeat_at, run_after, result, error)"
+)
+
+
 def test_documented_grants_are_enough(queue_url):
     name = f"home_jobs_test_{uuid.uuid4().hex[:12]}"
     role = sql.Identifier(name)
@@ -78,18 +83,27 @@ def test_documented_grants_are_enough(queue_url):
             run(sql.SQL("SET ROLE {}").format(role))
             job = jobs.enqueue("a.b", "cpu", {}, dedupe_key="k")
             assert jobs.enqueue("a.b", "cpu", {}, dedupe_key="k") == job
+            other = jobs.enqueue("a.b", "cpu", {}, dedupe_key=None)
             run("RESET ROLE")
             run(sql.SQL("REVOKE INSERT ON core.jobs FROM {}").format(role))
-            grant("UPDATE")  # worker: SELECT, UPDATE
+            grant(AI_WORKER_UPDATE)  # ai_worker: SELECT and these columns
             run(sql.SQL("SET ROLE {}").format(role))
             claimed = jobs.claim(None, ["cpu"])
             assert jobs.heartbeat(claimed)
             assert jobs.release(claimed)
+            assert jobs.complete(jobs.claim(None, ["cpu"]), {})
             claimed = jobs.claim(None, ["cpu"])
+            assert claimed.id == other.id
+            assert jobs.release(claimed, timedelta(0))
+            assert jobs.fail(jobs.claim(None, ["cpu"]), "x", permanent=True)
+            assert jobs.requeue(other.id) is not None  # these columns suffice
+            claimed = jobs.claim(None, ["cpu"])
+            run("RESET ROLE")
+            grant("UPDATE")  # reaper and requeue
+            run(sql.SQL("SET ROLE {}").format(role))
             assert jobs.reap(older_than=timedelta(0))
-            claimed = jobs.claim(None, ["cpu"])
-            assert jobs.fail(claimed, "x", permanent=True)
-            assert jobs.requeue(job.id)
+            assert jobs.fail(jobs.claim(None, ["cpu"]), "x", permanent=True)
+            assert jobs.requeue(other.id)
             assert jobs.complete(jobs.claim(None, ["cpu"]), {})
         finally:
             run("RESET ROLE")

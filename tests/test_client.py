@@ -180,4 +180,7 @@ def test_dedupe_key_depends_on_every_part():
         keys.add(dedupe_key(*base[:i], "other", *base[i + 1 :]))
     keys.add(dedupe_key(*base[:3]))
     assert len(keys) == 6
-    assert dedupe_key(*base) == dedupe_key(*base)
+    # Pinned: changing the encoding would re-run every cached job.
+    assert dedupe_key(*base) == (
+        "30c24e616465321e82cc3f38bb5bb5a8a17d2f05a1fce1b2b306754bb32ff539"
+    )

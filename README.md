@@ -56,6 +56,9 @@ with JobClient.connect(url, worker_id="worker-1") as jobs:
 - **Ownership:** `heartbeat`, `complete`, `fail` and `release` take the job that
   `claim` returned, and work only for that `worker_id` and attempt. Give each worker
   process its own `WORKER_ID` (default `<hostname>:<pid>`).
+- **Known limit:** `requeue` sets `attempts` back to 0. A run that was reaped to
+  `dead`, then requeued and re-claimed under the same `WORKER_ID` while the old run
+  is still alive, could complete the new claim. There is no claim-token column.
 - **Bad output:** `complete` raises `ValueError` or `TypeError` for a result that
   `jsonb` can't hold (NUL characters included). Then `fail` the job.
 - **Reaper:** `reap()` re-queues `running` jobs with no heartbeat for 10 minutes, or
@@ -68,14 +71,61 @@ with JobClient.connect(url, worker_id="worker-1") as jobs:
 
 ## Grants
 
-The migration issues none. Every role needs `USAGE` on schema `core`, plus these on
-`core.jobs`:
+The migration issues none. Every role needs `USAGE` on schema `core`.
 
-| Role does | Calls | Grants |
+| Calls | On `core.jobs` | On `core.schedules` |
 |---|---|---|
-| Produces | `enqueue`, `get`, `wait` | `SELECT`, `INSERT` |
-| Works | `claim`, `heartbeat`, `complete`, `fail`, `release` | `SELECT`, `UPDATE` |
-| Retries its jobs | `requeue` | `SELECT`, `UPDATE` |
-| Reaps | `reap` | `SELECT`, `UPDATE` |
+| `enqueue`, `get`, `wait` | `SELECT`, `INSERT` (`ON CONFLICT ... RETURNING` needs both) | |
+| `claim`, `heartbeat`, `complete`, `fail`, `release` | `SELECT`, `UPDATE` | |
+| `requeue`, `reap` | `SELECT`, `UPDATE` | |
+| Schedule ticker | `SELECT`, `INSERT` | `SELECT`, `UPDATE` |
+| Registering a schedule | | `INSERT` |
 
-`enqueue` needs `SELECT` as well as `INSERT` (`ON CONFLICT ... RETURNING`).
+| Role | Does | `core.jobs` | `core.schedules` |
+|---|---|---|---|
+| `ingestor` (API, its NAS `cpu`/`ocr` workers) | enqueue, ticker, reaper, work | `SELECT`, `INSERT`, `UPDATE` | `SELECT`, `INSERT`, `UPDATE` |
+| `home_api`, `librarian` | enqueue, read, requeue, work their own kinds | `SELECT`, `INSERT`, `UPDATE` | none (`INSERT` if it registers one) |
+| `transformer` (and its transform worker) | enqueue `finance.categorise`, read, work | `SELECT`, `INSERT`, `UPDATE` | none |
+| `ai_worker` | work `llm` jobs | `SELECT`, `UPDATE` | none |
+
+An app that only enqueues and reads its jobs needs no `UPDATE`; it does as soon as it
+requeues or runs a worker. For `ai_worker`, `UPDATE` can be narrowed to the columns
+the worker writes: `status, attempts, locked_by, heartbeat_at, run_after, result,
+error`. It then can't rewrite a job's kind or payload.
+
+**Grants can't restrict a role to its own kinds.** Any role with `UPDATE` can change
+any job, and any role with `SELECT` can read every payload and result. Row-level
+security could limit this, but it isn't recommended here: all roles run our own code
+for one household, kinds don't map cleanly to roles by prefix (`pantry.*` is consumed
+by `home_api`, `finance.*` is enqueued by `transformer`), and every new kind would
+need a policy change. Revisit if a role is ever held by code we don't control.
+
+## ai-worker
+
+A generic worker for `llm` jobs against a local OpenAI-compatible server (Ollama or
+LM Studio). It holds no app code: the request comes from the job's payload.
+
+```sh
+uv run ai-worker   # settings from the environment or .env, see .env.example
+```
+
+It prints the queued `llm` jobs per kind, works until none is due, and exits.
+
+- **Result:** `{"output": ..., "model": "<tag>", "duration_ms": ...}`.
+- **Output that doesn't match `json_schema`:** asked once more, then `failed`. So is a
+  payload it can't use (no messages, a bad schema, images on a non-vision job).
+- **Server unavailable** (refused or dropped connection, 401, 403, 429, 502-504, or
+  a reply that isn't a chat completion): the job is released without using an
+  attempt and isn't due for a while, so other jobs go first. The worker also pauses,
+  5 s doubling to 60 s, and keeps trying until Ctrl-C.
+- **404** (model not pulled, or a wrong `OPENAI_BASE_URL`): the job is released, the
+  worker names the `MODEL_*` variable and takes no more of that class in this run.
+- **Dropped 3 times in a row** on the same job, by a server that accepts the
+  connection: `fail`, which uses an attempt.
+- **Other errors** (400, 500, no reply within 10 minutes): `fail`, with the usual
+  backoff and attempt limit, and the worker pauses as above.
+- **Ctrl-C:** the current job is finished if it is expected to need under 30 s more,
+  and never waited for longer than that; otherwise it is released. The estimate is
+  the median `duration_ms` of the last 20 `done` jobs of the same kind and model
+  class, less the time already spent. With no history it is released. A second
+  Ctrl-C, or SIGTERM, releases at once.
