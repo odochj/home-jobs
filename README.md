@@ -109,21 +109,32 @@ LM Studio). It holds no app code: the request comes from the job's payload.
 uv run ai-worker   # settings from the environment or .env, see .env.example
 ```
 
-It prints the queued `llm` jobs per kind, works until none is due, and exits.
+`OPENAI_BASE_URL` must be an `http` or `https` URL; anything else stops it at once.
+
+It prints the queued `llm` jobs per kind, then asks the server for `GET /models`.
+Unless that returns a model list, it exits non-zero before claiming anything. A
+`MODEL_*` value counts as listed if an id equals it, with or without `:latest`; an
+unlisted class is skipped with a warning, and if none is listed the worker exits
+non-zero. Otherwise it works until no job is due, and exits.
 
 - **Result:** `{"output": ..., "model": "<tag>", "duration_ms": ...}`.
 - **Output that doesn't match `json_schema`:** asked once more, then `failed`. So is a
   payload it can't use (no messages, a bad schema, images on a non-vision job).
-- **Server unavailable** (refused or dropped connection, 401, 403, 429, 502-504, or
-  a reply that isn't a chat completion): the job is released without using an
-  attempt and isn't due for a while, so other jobs go first. The worker also pauses,
-  5 s doubling to 60 s, and keeps trying until Ctrl-C.
-- **404** (model not pulled, or a wrong `OPENAI_BASE_URL`): the job is released, the
+- **Server unavailable** (refused or dropped connection; any status other than 200
+  apart from those below, redirects included; a 400, 413, 422 or 500 whose body
+  isn't a JSON object with an `error` key; a 200 without a string
+  `message.content`): the job is released without using an attempt, isn't due for a
+  while, and goes behind other jobs until one completes. The worker also pauses,
+  5 s doubling to 60 s. After 5 of these in a row it exits non-zero.
+- **404** (model removed, or a wrong `OPENAI_BASE_URL`): the job is released, the
   worker names the `MODEL_*` variable and takes no more of that class in this run.
-- **Dropped 3 times in a row** on the same job, by a server that accepts the
-  connection: `fail`, which uses an attempt.
-- **Other errors** (400, 500, no reply within 10 minutes): `fail`, with the usual
-  backoff and attempt limit, and the worker pauses as above.
+  It doesn't count towards the 5. If a run gets a 404 and nothing succeeds, or every
+  class is skipped, it exits non-zero.
+- **Uses an attempt** (`fail`, with the usual backoff and limit): a 400, 413, 422 or
+  500 with an `error` body, no reply within 10 minutes, or 3 dropped connections in
+  a row on one job by a server that accepts them. A 500 also counts towards the 5,
+  and doesn't reset the count, so a server that fails everything costs at most 5
+  attempts in a run.
 - **Ctrl-C:** the current job is finished if it is expected to need under 30 s more,
   and never waited for longer than that; otherwise it is released. The estimate is
   the median `duration_ms` of the last 20 `done` jobs of the same kind and model

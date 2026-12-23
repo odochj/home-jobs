@@ -9,12 +9,20 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
 from home_jobs.config import AiWorkerSettings
-from home_jobs.worker import AiWorker
+from home_jobs.worker import (
+    AiWorker,
+    ModelCall,
+    Stop,
+    Unavailable,
+    list_models,
+    main,
+)
 
 SCHEMA = {
     "type": "object",
@@ -24,6 +32,13 @@ SCHEMA = {
 MODELS = {"model_small": "s:1", "model_large": "l:1", "model_vision": "v:1"}
 GOOD, BAD = (200, '{"n": 1}'), (200, '{"n": "secret"}')
 DROP = (0, "")  # close the connection without replying
+# Bytes are sent as the whole body.
+SERVER_ERROR = (500, b'{"error": {"message": "x"}}')
+HTML = (200, b"<html>not an API</html>")
+
+
+def listing(*ids):
+    return 200, json.dumps({"data": [{"id": model_id} for model_id in ids]}).encode()
 
 
 class FakeModel(ThreadingHTTPServer):
@@ -32,6 +47,8 @@ class FakeModel(ThreadingHTTPServer):
         self.replies = []  # (status, content); GOOD when used up
         self.by_model = {}  # model: replies for it alone
         self.requests = []
+        self.gets = []
+        self.listing = listing("s:1", "l:1", "v:1")
         self.aborted = threading.Event()  # a client hung up while we held it
         self.release = threading.Event()
         self.release.set()
@@ -45,6 +62,13 @@ class FakeModel(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.server.gets.append(self.path)
+        status, body = self.server.listing
+        self.send_response(status)
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
         length = int(self.headers["Content-Length"])
         request = json.loads(self.rfile.read(length))
@@ -59,10 +83,13 @@ class Handler(BaseHTTPRequestHandler):
         if (status, content) == DROP:
             self.close_connection = True
             return
-        body = {"choices": [{"message": {"content": content}}]}
+        body = content
+        if not isinstance(content, bytes):
+            reply = {"choices": [{"message": {"content": content}}]}
+            body = json.dumps(reply).encode()
         self.send_response(status)
         self.end_headers()
-        self.wfile.write(json.dumps(body).encode())
+        self.wfile.write(body)
 
     def log_message(self, *args):
         pass
@@ -71,7 +98,8 @@ class Handler(BaseHTTPRequestHandler):
 @pytest.fixture
 def model():
     server = FakeModel()
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    # A short poll makes shutdown, after every test, quick.
+    threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
     yield server
     server.release.set()
     server.shutdown()
@@ -84,7 +112,8 @@ def worker(make_client, model, queue_url):
         postgres_url=queue_url, openai_base_url=model.url, **MODELS
     )
     worker = AiWorker(make_client("ai"), settings)
-    worker.outage_pause = 0.05
+    worker.outage_pause, worker.max_outage_pause = 0.05, 0.2
+    worker.poll_every = 0.05
     return worker
 
 
@@ -162,12 +191,27 @@ def test_remote_ref_is_not_fetched(client, worker, model):
     job = add(client, json_schema={"$ref": f"{model.url}/schema"})
     worker.run()
     assert client.get(job.id).status == "failed"
-    assert len(model.requests) == 1  # only the completion, never the $ref
+    assert (len(model.requests), model.gets) == (1, ["/v1/models"])  # no $ref fetch
 
 
-@pytest.mark.parametrize("status", [401, 503])
-def test_unavailable_server_releases_then_recovers(client, worker, model, status):
-    model.replies = [(status, "")] * 4
+@pytest.mark.parametrize(
+    "reply",
+    [
+        (302, ""),
+        (401, ""),
+        (413, ""),
+        (503, ""),
+        (400, b"<html>"),
+        (500, b"<html>"),
+        (500, b'{"detail": "x"}'),
+        (500, b'["error"]'),
+        (400, b'"error"'),
+        (422, b"<html>"),
+        HTML,
+    ],
+)
+def test_unavailable_server_releases_then_recovers(client, worker, model, reply):
+    model.replies = [reply] * 4
     job = add(client)
     worker.run()
     done = client.get(job.id)
@@ -259,23 +303,159 @@ def test_running_job_is_released(client, worker, model, signals, grace):
     assert model.aborted.wait(2)
 
 
-def test_server_error_uses_an_attempt(client, worker, model):
-    model.replies = [(500, "")]
+@pytest.mark.parametrize("status", [400, 413, 422, 500])
+def test_server_error_uses_an_attempt(client, worker, model, status):
+    model.replies = [(status, SERVER_ERROR[1])]
     job = add(client)
     worker.run()
     queued = client.get(job.id)
     assert (queued.status, queued.attempts) == ("queued", 1)
 
 
-def test_endpoint_down_releases(client, worker):
+def closed_url():
     with socket.socket() as unused:
         unused.bind(("127.0.0.1", 0))
-        worker.base_url = f"http://127.0.0.1:{unused.getsockname()[1]}/v1"
+        return f"http://127.0.0.1:{unused.getsockname()[1]}/v1"
+
+
+def untouched(client, job):
+    job = client.get(job.id)
+    return (job.status, job.attempts, job.locked_by) == ("queued", 0, None)
+
+
+def test_endpoint_down_claims_nothing(client, worker):
+    worker.base_url = closed_url()
     job = add(client)
-    threading.Timer(0.5, worker.interrupt).start()
+    with pytest.raises(Stop, match="OPENAI_BASE_URL"):
+        worker.run()
+    assert untouched(client, job)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        HTML,
+        (404, b""),
+        (500, listing("s:1", "l:1", "v:1")[1]),  # a model list, but not a 200
+        (302, b""),
+        (200, b'{"data": "x"}'),
+        (200, b'{"data": [{"id": 1}]}'),
+        (200, b'{"models": []}'),
+        listing("other:1"),
+        listing(),
+    ],
+)
+def test_probe_stops_before_claiming(client, worker, model, reply):
+    model.listing = reply
+    job = add(client)
+    with pytest.raises(Stop, match="OPENAI_BASE_URL"):
+        worker.run()
+    assert untouched(client, job)
+    assert not model.requests
+
+
+def test_unlisted_model_is_skipped(client, worker, model, capsys):
+    model.listing = listing("s:1", "l:1")
+    skipped, good = add(client, "vision"), add(client)
     worker.run()
-    released = client.get(job.id)
-    assert (released.status, released.attempts) == ("queued", 0)
+    assert client.get(good.id).status == "done"
+    assert untouched(client, skipped)
+    assert "MODEL_VISION" in capsys.readouterr().out
+
+
+def test_untagged_name_matches_latest(client, worker, model):
+    worker.models = {"small": "s"}
+    model.listing = listing("s:latest")
+    job = add(client)
+    worker.run()
+    assert client.get(job.id).status == "done"
+    assert model.asked() == ["s"]
+
+
+@pytest.mark.parametrize("reply", [HTML, (503, ""), DROP])
+def test_five_unavailable_in_a_row_exit_non_zero(
+    client, model, queue_url, monkeypatch, reply
+):
+    for name, value in MODELS.items():
+        monkeypatch.setenv(name.upper(), value)
+    monkeypatch.setenv("POSTGRES_URL", queue_url)
+    monkeypatch.setenv("OPENAI_BASE_URL", model.url)
+    monkeypatch.setattr(sys, "argv", ["ai-worker"])
+    monkeypatch.setattr(AiWorker, "outage_pause", 0.01)
+    monkeypatch.setattr(AiWorker, "max_outage_pause", 0.05)
+    monkeypatch.setattr(signal, "signal", lambda *args: None)
+    model.replies = [reply] * 20
+    jobs = [add(client) for _ in range(5 if reply == DROP else 3)]
+    with pytest.raises(SystemExit, match="5 times in a row"):
+        main()
+    assert len(model.requests) == 5
+    assert all(untouched(client, job) for job in jobs)
+
+
+def test_completion_resets_the_unavailable_count(client, worker, model):
+    down, refused = (503, ""), (400, SERVER_ERROR[1])
+    model.replies = [down] * 4 + [GOOD] + [down] * 4 + [refused] + [down] * 4
+    worker.jobs.backoff = timedelta(0)
+    jobs = [add(client), add(client)]
+    worker.run()
+    assert [client.get(job.id).status for job in jobs] == ["done", "done"]
+    assert len(model.requests) == 15
+
+
+def test_server_failing_everything_costs_five_attempts(client, worker, model):
+    model.replies = [SERVER_ERROR] * 20
+    jobs = [add(client) for _ in range(8)]
+    with pytest.raises(Stop, match="5 times in a row"):
+        worker.run()
+    assert len(model.requests) == 5
+    assert sum(client.get(job.id).attempts for job in jobs) == 5
+
+
+def test_third_drop_can_be_the_one_that_stops(client, worker, model):
+    model.replies = [(503, ""), (503, ""), DROP, DROP, DROP]
+    job = add(client)
+    with pytest.raises(Stop, match="5 times in a row"):
+        worker.run()
+    failed = client.get(job.id)
+    assert (failed.status, failed.attempts, len(model.requests)) == ("queued", 1, 5)
+    assert "dropped the connection" in failed.error
+
+
+@pytest.mark.parametrize(
+    "classes", [["small"], ["small", "large", "vision"]], ids=["one", "every"]
+)
+def test_404_for_every_chat_exits_non_zero(client, worker, model, classes):
+    model.replies = [(404, "")] * 9
+    jobs = [add(client, model_class) for model_class in classes]
+    with pytest.raises(Stop, match="404"):
+        worker.run()
+    assert all(untouched(client, job) for job in jobs)
+
+
+def test_404_does_not_count_as_unavailable(client, worker, model):
+    model.by_model = {"v:1": [(404, "")], "l:1": [(404, "")]}
+    model.replies = [(503, "")] * 4
+    add(client, "vision")
+    add(client, "large")
+    job = add(client)
+    worker.run()
+    assert client.get(job.id).status == "done"
+
+
+@pytest.mark.parametrize("url, expected", [("http://h/v1", 80), ("https://h/v1", 443)])
+def test_default_port(monkeypatch, url, expected):
+    ports = []
+
+    def connect(address, *args, **kwargs):
+        ports.append(address[1])
+        raise OSError("no network in tests")
+
+    monkeypatch.setattr(socket, "create_connection", connect)
+    with pytest.raises(Unavailable):
+        ModelCall(url, 1).chat({})
+    with pytest.raises(Stop):
+        list_models(url)
+    assert ports == [expected, expected]
 
 
 def test_interrupt_finishes_a_short_job(client, worker, model):
@@ -373,3 +553,127 @@ def test_settings_are_checked(client, queue_url):
     for options in ({"worker_needs": "cpu,llm", **MODELS}, {"model_small": "s:1"}):
         with pytest.raises(ValueError):
             AiWorker(client, AiWorkerSettings(postgres_url=queue_url, **options))
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["127.0.0.1:11434/v1", "localhost:11434", "ftp://h/v1", "http:///v1",
+     "http://h:abc/v1", "http://h:99999", "http://[::1", "http://u:p@h/v1"],
+)  # fmt: skip
+def test_bad_base_url_is_refused(client, queue_url, url):
+    settings = AiWorkerSettings(postgres_url=queue_url, openai_base_url=url, **MODELS)
+    with pytest.raises(ValueError, match="OPENAI_BASE_URL"):
+        AiWorker(client, settings)
+
+
+def test_bad_base_url_is_one_line(queue_url):
+    env = {name.upper(): value for name, value in MODELS.items()}
+    process = start_cli(POSTGRES_URL=queue_url, OPENAI_BASE_URL="localhost", **env)
+    _, errors = process.communicate(timeout=10)
+    assert process.returncode == 1
+    assert errors.startswith("OPENAI_BASE_URL")
+    assert errors.count("\n") == 1
+
+
+def test_https_is_never_sent_as_plain_http():
+    received = []
+    with socket.create_server(("127.0.0.1", 0)) as server:
+
+        def accept():
+            connection, _ = server.accept()
+            with connection:
+                received.append(connection.recv(4096))
+
+        thread = threading.Thread(target=accept, daemon=True)
+        thread.start()
+        url = f"https://127.0.0.1:{server.getsockname()[1]}/v1"
+        with pytest.raises(Unavailable):
+            ModelCall(url, 5).chat({"messages": "private-text"})
+        thread.join(5)
+    assert received[0][0] == 0x16  # a TLS handshake
+    assert b"private-text" not in received[0]
+
+
+@pytest.mark.parametrize(
+    "body", [(200, None), (200, ["a"])], ids=["null", "not-a-string"]
+)
+def test_reply_without_content_releases(client, worker, model, body):
+    model.replies = [body]
+    job = add(client)
+    worker.run()
+    done = client.get(job.id)
+    assert (done.status, done.attempts, len(model.requests)) == ("done", 1, 2)
+
+
+def test_two_urgent_unavailable_jobs_dont_hold_back_another(client, worker, model):
+    model.by_model = {"v:1": [(503, "")] * 2, "l:1": [(503, "")] * 2}
+    payload = {"messages": [{"role": "user", "content": "x"}], "json_schema": SCHEMA}
+    for model_class in ("vision", "large"):
+        client.enqueue(
+            "a.ask",
+            "llm",
+            payload,
+            dedupe_key=None,
+            model_class=model_class,
+            priority=10,
+        )
+    good = add(client)
+    worker.run()
+    assert model.asked()[:3] == ["v:1", "l:1", "s:1"]
+    assert client.get(good.id).status == "done"
+
+
+@pytest.mark.parametrize(
+    "change, limit",
+    [
+        ("status = 'running', locked_by = 'other'", 1.8),  # taken: after the pause
+        ("run_after = now() + interval '1 hour'", 3.5),  # once the delay passes
+    ],
+)
+def test_deferred_job_expires(client, worker, model, change, limit):
+    worker.outage_pause = 1  # pause 1 s, job deferred 2 s
+    worker.max_outage_pause, worker.poll_every = 60, 0.5
+    model.replies = [(503, "")]
+    job = add(client)
+    claims = []
+    claim = worker.jobs.claim
+    worker.jobs.claim = lambda *a, **kw: claims.append(1) or claim(*a, **kw)
+    other = threading.Timer(
+        0.3, client.conn.execute, (f"UPDATE core.jobs SET {change}",)
+    )
+    give_up = threading.Timer(6, worker.interrupt)  # so a failure can't hang
+    other.start()
+    give_up.start()
+    started = time.monotonic()
+    worker.run()
+    give_up.cancel()
+    assert time.monotonic() - started < limit
+    assert not worker.interrupts
+    assert len(claims) <= 5  # polled every 0.5 s, not spinning
+    assert client.get(job.id).attempts == 0
+
+
+@pytest.mark.parametrize(
+    "replies, attempts",
+    [([DROP, DROP, (503, ""), DROP], 1), ([DROP, DROP, SERVER_ERROR, DROP], 2)],
+    ids=["503", "500"],
+)
+def test_another_outcome_resets_the_drop_count(
+    client, worker, model, replies, attempts
+):
+    worker.jobs.backoff = timedelta(0)
+    model.replies = list(replies)
+    job = add(client)
+    worker.run()
+    done = client.get(job.id)
+    assert (done.status, len(model.requests)) == ("done", len(replies) + 1)
+    assert done.attempts == attempts
+
+
+def test_success_resets_the_pause(client, worker, model, capsys):
+    model.replies = [(503, ""), GOOD, (503, "")]
+    add(client)
+    add(client)
+    worker.run()
+    out = capsys.readouterr().out.splitlines()
+    assert [line for line in out if "pausing" in line] == ["pausing 0.05 s"] * 2

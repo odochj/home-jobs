@@ -153,14 +153,19 @@ class JobClient:
         kinds: Sequence[str] | None,
         needs: Sequence[str],
         model_classes: Sequence[str] | None = None,
+        *,
+        last: Sequence[int] = (),
     ) -> Job | None:
         """Take the most urgent due job, or None. `kinds=None` means any kind.
-        `model_classes` limits `llm` jobs only; None means any."""
+        `model_classes` limits `llm` jobs only; None means any. The ids in `last`
+        are taken only when no other job is due."""
         if any(isinstance(arg, str) for arg in (kinds, needs, model_classes)):
             raise TypeError("kinds, needs and model_classes are lists, not strings")
         self._require_idle("claim")
+        # Only when needed: the extra term stops Postgres using the claim index.
+        avoid = "id = ANY(%(last)s::bigint[]), " if last else ""
         return self._one(
-            """UPDATE core.jobs
+            f"""UPDATE core.jobs
                SET status = 'running', attempts = attempts + 1,
                    locked_by = %(worker)s, heartbeat_at = now()
                WHERE id = (
@@ -170,12 +175,13 @@ class JobClient:
                      AND (%(kinds)s::text[] IS NULL OR kind = ANY(%(kinds)s::text[]))
                      AND (model_class IS NULL OR %(classes)s::text[] IS NULL
                           OR model_class = ANY(%(classes)s::text[]))
-                   ORDER BY priority, run_after, id
+                   ORDER BY {avoid}priority, run_after, id
                    FOR UPDATE SKIP LOCKED
                    LIMIT 1)
                RETURNING *""",
             {
                 "worker": self.worker_id,
+                "last": list(last),
                 "needs": list(needs),
                 "kinds": None if kinds is None else list(kinds),
                 "classes": None if model_classes is None else list(model_classes),

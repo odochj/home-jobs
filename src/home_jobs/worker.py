@@ -12,7 +12,7 @@ import socket
 import threading
 import time
 from datetime import timedelta
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 import jsonschema
 import psycopg
@@ -22,9 +22,12 @@ from home_jobs.client import Job, JobClient
 from home_jobs.config import AiWorkerSettings
 
 GRACE = 30.0  # seconds a job may still take after Ctrl-C
-# Statuses that say the server or its setup is the problem, not this job.
-UNAVAILABLE = {401, 403, 429, 502, 503, 504}
 MAX_DROPS = 3  # dropped connections in a row before a job is failed
+MAX_UNAVAILABLE = 5  # in a row, 404s apart, before the worker gives up
+
+
+class Stop(Exception):
+    """The worker can't go on: exit non-zero with this one line."""
 
 
 class Unavailable(Exception):
@@ -43,6 +46,11 @@ class JobError(Exception):
     def __init__(self, message: str, *, permanent: bool = False):
         super().__init__(message)
         self.permanent = permanent
+
+
+class ServerError(JobError):
+    """A 500 in the API's error shape. It uses the job's attempt, but it may just
+    as well be the server, so it also counts towards MAX_UNAVAILABLE."""
 
 
 def build_request(job: Job, model: str) -> tuple[dict, jsonschema.protocols.Validator]:
@@ -86,6 +94,47 @@ def build_request(job: Job, model: str) -> tuple[dict, jsonschema.protocols.Vali
     return body, validator_class(schema, registry=referencing.Registry())
 
 
+def _connection(url: SplitResult, timeout: float) -> http.client.HTTPConnection:
+    """http.client ignores proxy settings and never follows a redirect."""
+    if url.scheme == "https":
+        return http.client.HTTPSConnection(
+            url.hostname, url.port or 443, timeout=timeout
+        )
+    return http.client.HTTPConnection(url.hostname, url.port or 80, timeout=timeout)
+
+
+def list_models(base_url: str, timeout: float = 10) -> set[str]:
+    """The model ids from `GET {base}/models`: proof that this is such a server."""
+    url = urlsplit(base_url)
+    conn = _connection(url, timeout)
+    failed = "OPENAI_BASE_URL: GET /models failed"
+    try:
+        conn.request("GET", f"{url.path.rstrip('/')}/models")
+        response = conn.getresponse()
+        status, raw = response.status, response.read()
+    except (OSError, http.client.HTTPException) as error:
+        raise Stop(f"{failed} ({type(error).__name__})") from error
+    finally:
+        conn.close()
+    if status != 200:
+        raise Stop(f"{failed} (HTTP {status})")
+    try:
+        ids = {model["id"] for model in json.loads(raw)["data"]}
+        if not all(isinstance(model_id, str) for model_id in ids):
+            raise TypeError("an id isn't a string")
+    except (ValueError, LookupError, TypeError) as error:
+        raise Stop(f"{failed} (the reply isn't a model list)") from error
+    return ids
+
+
+def _is_error_body(raw: bytes) -> bool:
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return False
+    return isinstance(body, dict) and "error" in body
+
+
 class ModelCall:
     """The requests for one job. `cancel`, from another thread, cuts the connection,
     which also tells the server to stop generating."""
@@ -94,6 +143,7 @@ class ModelCall:
         self.url = urlsplit(base_url)
         self.timeout = timeout
         self.cancelled = False
+        self.answered = False  # a completion or an API error has come back
         self.sock = None
 
     def cancel(self) -> None:
@@ -103,12 +153,7 @@ class ModelCall:
                 self.sock.shutdown(socket.SHUT_RDWR)
 
     def chat(self, body: dict) -> str:
-        secure = self.url.scheme == "https"
-        connection_class = (
-            http.client.HTTPSConnection if secure else http.client.HTTPConnection
-        )
-        # http.client ignores proxy settings, so payloads stay on this route.
-        conn = connection_class(self.url.netloc, timeout=min(self.timeout, 10))
+        conn = _connection(self.url, min(self.timeout, 10))
         try:
             try:
                 conn.connect()
@@ -131,14 +176,23 @@ class ModelCall:
             conn.close()
         if status == 404:
             raise ModelMissing("HTTP 404")
+        # Only the API's own error shape blames the job; a proxy's page doesn't.
+        if status in (400, 413, 422, 500) and _is_error_body(raw):
+            message = f"HTTP {status} from the model server"
+            if status == 500:
+                raise ServerError(message)
+            self.answered = True
+            raise JobError(message)
         if status != 200:
-            if status in UNAVAILABLE or status < 400:
-                raise Unavailable(f"HTTP {status}")
-            raise JobError(f"HTTP {status} from the model server")
+            raise Unavailable(f"HTTP {status}")
         try:
-            return json.loads(raw)["choices"][0]["message"]["content"] or ""
-        except (ValueError, LookupError, TypeError) as error:
-            raise Unavailable("the reply isn't a chat completion") from error
+            content = json.loads(raw)["choices"][0]["message"]["content"]
+        except (ValueError, LookupError, TypeError):
+            content = None
+        if not isinstance(content, str):
+            raise Unavailable("the reply isn't a chat completion")
+        self.answered = True
+        return content
 
     def infer(self, body: dict, validator):
         """The output, matching the schema. One retry, then a permanent error."""
@@ -162,12 +216,28 @@ class ModelCall:
         raise JobError(f"output doesn't match the schema: {problem}", permanent=True)
 
 
+def check_base_url(url: str) -> None:
+    """Raise ValueError unless this is a usable http or https URL."""
+    try:
+        parts = urlsplit(url)
+        usable = parts.scheme in ("http", "https") and bool(parts.hostname)
+        _ = parts.port  # raises if it isn't a number in range
+        usable = usable and "@" not in parts.netloc
+    except ValueError:
+        usable = False
+    if not usable:
+        raise ValueError(
+            "OPENAI_BASE_URL must be http(s)://host[:port][/path], without a user"
+        )
+
+
 class AiWorker:
     heartbeat_every = 30.0
     request_timeout = 600.0
     outage_pause = 5.0
     max_outage_pause = 60.0
     grace = GRACE
+    poll_every = 0.5  # while waiting for released jobs
 
     def __init__(self, jobs: JobClient, settings: AiWorkerSettings):
         needs = _split(settings.worker_needs)
@@ -179,14 +249,19 @@ class AiWorker:
             if not model:
                 raise ValueError(f"set MODEL_{model_class.upper()}")
             self.models[model_class] = model
+        check_base_url(settings.openai_base_url)
         self.jobs = jobs
         self.base_url = settings.openai_base_url
         self.interrupts = 0
         self.interrupted_at = 0.0
         self.pause = self.outage_pause
         self.deferred: dict[int, float] = {}  # released jobs to wait for
+        self.avoid: set[int] = set()  # released since the server last completed one
         self.drops: dict[int, int] = {}  # job id: drops in a row
-        self.missing: set[str] = set()  # model classes that answered 404
+        self.missing: set[str] = set()  # model classes the server doesn't have
+        self.unavailable = 0  # in a row
+        self.answered = False  # a completion or a refusal of one job, this run
+        self.not_found = False  # a chat answered 404, this run
 
     def interrupt(self, signum: int = signal.SIGINT, _frame=None) -> None:
         """Signal handler: only counts, the main loop does the rest. SIGTERM counts
@@ -209,29 +284,63 @@ class AiWorker:
             _say("no llm jobs queued")
         self.pause = self.outage_pause
         self.deferred, self.drops, self.missing = {}, {}, set()
+        self.avoid, self.unavailable = set(), 0
+        self.answered = self.not_found = False
+        self._probe()
         while not self.interrupts:
             classes = [name for name in self.models if name not in self.missing]
-            job = self.jobs.claim(None, ["llm"], classes)
+            before = time.monotonic()
+            job = self.jobs.claim(None, ["llm"], classes, last=sorted(self.avoid))
             if job is None:
-                now = time.monotonic()
-                self.deferred = {
-                    job_id: due
-                    for job_id, due in self.deferred.items()
-                    if due + 1 > now
-                }
+                self._expire_deferred(before)
                 if not self.deferred:
                     break
-                time.sleep(0.05)
+                self._sleep(self.poll_every)
                 continue
             self.deferred.pop(job.id, None)
             if self.process(job):
                 continue
             _say(f"pausing {self.pause:g} s")
-            until = time.monotonic() + self.pause
-            while not self.interrupts and time.monotonic() < until:
-                time.sleep(min(0.05, self.pause))
+            self._sleep(self.pause)
             self.pause = min(self.pause * 2, self.max_outage_pause)
         _say(f"stopped; {sum(self.queue_depth().values())} llm jobs still queued")
+        # Every model the run tried was missing: most likely a wrong address.
+        all_missing = self.missing >= set(self.models)
+        if self.not_found and (all_missing or not self.answered):
+            raise Stop("OPENAI_BASE_URL: chat requests got 404 and none succeeded")
+
+    def _probe(self) -> None:
+        """Before any job is claimed: is this a model server, with our models?"""
+        listed = list_models(self.base_url)
+        for model_class, model in self.models.items():
+            if model not in listed and f"{model}:latest" not in listed:
+                self.missing.add(model_class)
+                _say(
+                    f"MODEL_{model_class.upper()}: '{model}' isn't listed by the "
+                    f"server; {model_class} jobs stay queued"
+                )
+        if self.missing >= set(self.models):
+            raise Stop("OPENAI_BASE_URL lists none of the MODEL_* models")
+
+    def _sleep(self, seconds: float) -> None:
+        until = time.monotonic() + seconds
+        while not self.interrupts and (left := until - time.monotonic()) > 0:
+            time.sleep(min(0.05, left))
+
+    def _expire_deferred(self, claimed_at: float) -> None:
+        """Stop waiting for a released job once its delay had passed at the last
+        claim, or someone else has taken it."""
+        if not self.deferred:
+            return
+        queued = self.jobs.conn.execute(
+            "SELECT id FROM core.jobs WHERE id = ANY(%s) AND status = 'queued'",
+            (list(self.deferred),),
+        ).fetchall()
+        self.deferred = {
+            job_id: self.deferred[job_id]
+            for (job_id,) in queued
+            if self.deferred[job_id] > claimed_at
+        }
 
     def process(self, job: Job) -> bool:
         """Run one claimed job. False means the server is in trouble: back off."""
@@ -253,11 +362,15 @@ class AiWorker:
                 raise JobError("output can't be stored", permanent=True) from error
             _say(f"job {job.id} {'done' if stored else 'was lost to another run'}")
             self.pause = self.outage_pause
+            self.avoid.clear()
         except Unavailable as error:
             return self._unavailable(job, error)
         except JobError as error:
             self.drops.pop(job.id, None)
             self._fail(job, error)
+            if isinstance(error, ServerError):
+                self.unavailable += 1
+                self._give_up_if_due(error)
             return error.permanent
         except BaseException:
             # Best effort: the reaper covers a lost database connection.
@@ -273,19 +386,24 @@ class AiWorker:
 
     def _unavailable(self, job: Job, error: Unavailable) -> bool:
         """Release with a delay, so that other jobs go first. False: pause too."""
+        if not isinstance(error, ModelMissing):
+            self.unavailable += 1
         if isinstance(error, Dropped):
             self.drops[job.id] = self.drops.get(job.id, 0) + 1
             if self.drops[job.id] >= MAX_DROPS:
                 del self.drops[job.id]
                 reason = f"the model server dropped the connection {MAX_DROPS} times"
                 self._fail(job, JobError(reason))
+                self._give_up_if_due(error)
                 return False
         else:
             self.drops.pop(job.id, None)
         # Longer than the worker's own pause, so the next claim is another job.
         delay = 2 * self.pause
         self.jobs.release(job, timedelta(seconds=delay))
+        self.avoid.add(job.id)
         if isinstance(error, ModelMissing):
+            self.not_found = True
             self.missing.add(job.model_class)
             _say(
                 f"MODEL_{job.model_class.upper()}: 404 for "
@@ -295,7 +413,15 @@ class AiWorker:
             return True
         self.deferred[job.id] = time.monotonic() + delay
         _say(f"model server unavailable ({error}); job {job.id} released")
+        self._give_up_if_due(error)
         return False
+
+    def _give_up_if_due(self, error: Exception) -> None:
+        if self.unavailable >= MAX_UNAVAILABLE:
+            raise Stop(
+                f"OPENAI_BASE_URL: model server unavailable {MAX_UNAVAILABLE} times "
+                f"in a row (last: {error}); stopping"
+            )
 
     def _await(self, job: Job, body: dict, validator, started: float):
         """Call the model on a thread, so this one can heartbeat and watch for
@@ -332,6 +458,9 @@ class AiWorker:
                     if not self.jobs.heartbeat(job):
                         _say(f"job {job.id} was lost; abandoning it")
                         return False, None
+            if model_call.answered:
+                self.unavailable = 0
+                self.answered = True
             return True, outcome[0]
         finally:
             if thread.is_alive():  # given up: stop the request before the next job
@@ -376,7 +505,10 @@ def main() -> None:
                 raise SystemExit(str(error)) from None
             signal.signal(signal.SIGINT, worker.interrupt)
             signal.signal(signal.SIGTERM, worker.interrupt)
-            worker.run()
+            try:
+                worker.run()
+            except Stop as stop:
+                raise SystemExit(str(stop)) from None
     except (psycopg.OperationalError, psycopg.InterfaceError) as error:
         reason = type(error).__name__
         raise SystemExit(
