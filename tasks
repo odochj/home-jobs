@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+
+set -e  # Exit on error
+set -u  # Error on unset variables
+
+case "${1:-}" in
+    init)
+        uv sync
+        uv run pre-commit install
+        ;;
+    test)
+        uv run pytest -q
+        ;;
+    lint)
+        uv run pre-commit run --all-files
+        ;;
+    format)
+        uv run ruff check --fix .
+        uv run ruff format .
+        ;;
+    migrate)
+        uv run python -m home_jobs.migrate
+        ;;
+    *)
+        echo "Usage: ./tasks [init|test|lint|format|migrate]"
+        exit 1
+        ;;
+esac
